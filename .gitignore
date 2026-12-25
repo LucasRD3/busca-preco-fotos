@@ -1,0 +1,12 @@
+# Tabela de precos da loja: nunca publicar
+VALOR.QRP
+*.QRP
+
+app/cache/
+__pycache__/
+*.log
+*.csv
+*.tmp
+
+# Fotos de casamento duvidoso (so para conferir no PC)
+fotos/_CONFERIR/

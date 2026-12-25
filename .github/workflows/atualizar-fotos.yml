@@ -1,0 +1,49 @@
+# Procura as fotos que faltam sempre que o Gestor publica uma tabela de preços nova.
+# A API da Vercel avisa por repository_dispatch; também dá para rodar à mão em Actions → Run workflow.
+name: Atualizar fotos
+
+on:
+  repository_dispatch:
+    types: [tabela_atualizada]
+  workflow_dispatch:
+
+concurrency:
+  group: atualizar-fotos
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  fotos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - run: pip install requests Pillow
+
+      - name: Baixar as fotos que faltam
+        env:
+          API_URL: ${{ secrets.API_URL }}
+          CHAVE_TERMINAL: ${{ secrets.CHAVE_TERMINAL }}
+        # --sem-conferir: as de casamento duvidoso não são publicadas, então nem baixa.
+        run: python app/baixar_fotos.py --tabela-url "$API_URL" --chave "$CHAVE_TERMINAL" --dest . --sem-conferir
+
+      - name: Publicar as fotos novas
+        run: |
+          git add fotos/
+          if git diff --cached --quiet; then
+            echo "Nenhuma foto nova."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Atualiza fotos automaticamente"
+          # Uma foto enviada pelo Gestor durante a execução vale mais que a baixada aqui.
+          git pull --rebase -X ours
+          git push
