@@ -371,12 +371,65 @@ def download_one(rec: dict, target_dir: Path, label: str):
     return label, "erro_download", rec, "", rec["urls"][0] if rec["urls"] else ""
 
 
+class Andamento:
+    """Da noticias da busca para a API (POST /api/foto) a cada poucos segundos; o Gestor mostra. Falha aqui nunca atrapalha."""
+
+    INTERVALO = 3.0
+
+    def __init__(self, api_url: str, chave: str):
+        self.url = api_url.strip().rstrip("/") + "/api/foto"
+        self.headers = {"x-chave": chave.strip()}
+        self.dados = {"estado": "consultando", "total": 0, "semFoto": 0, "achadas": 0, "baixadas": 0}
+        self.lock = threading.Lock()
+        self.fim = threading.Event()
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+
+    def iniciar(self, total: int, sem_foto: int):
+        self.dados.update(total=total, semFoto=sem_foto)
+        self.thread.start()
+
+    def achou(self, quantas: int):
+        with self.lock:
+            self.dados["achadas"] += quantas
+            self.dados["estado"] = "baixando"
+
+    def baixou(self):
+        with self.lock:
+            self.dados["baixadas"] += 1
+
+    def _enviar(self):
+        with self.lock:
+            corpo = dict(self.dados)
+        try:
+            requests.post(self.url, json=corpo, headers=self.headers, timeout=(5, 10))
+        except requests.RequestException:
+            pass
+        return corpo
+
+    def _loop(self):
+        ultimo = None
+        while True:
+            if self.dados != ultimo:
+                ultimo = self._enviar()
+            if self.fim.wait(self.INTERVALO):
+                return
+
+    def terminar(self):
+        """Baixou tudo; quem avisa "pronta" e o workflow, depois de publicar as fotos."""
+        self.fim.set()
+        self.thread.join()
+        with self.lock:
+            self.dados["estado"] = "publicando"
+        self._enviar()
+
+
 class StreamingDownloader:
     """Enfileira downloads em tempo real enquanto as redes ainda estao consultando."""
 
-    def __init__(self, dest_dir: Path, conferir_dir: Path, max_workers: int = 40):
+    def __init__(self, dest_dir: Path, conferir_dir: Path, max_workers: int = 40, andamento: Andamento = None):
         self.dest_dir = dest_dir
         self.conferir_dir = conferir_dir
+        self.andamento = andamento
         self.dest_dir.mkdir(parents=True, exist_ok=True)
         self.pool = ThreadPoolExecutor(max_workers=max_workers)
         self.lock = threading.Lock()
@@ -388,13 +441,23 @@ class StreamingDownloader:
         if not records:
             return
         target_dir = self.dest_dir if label == "ALTA" else self.conferir_dir
+        contar = self.andamento is not None and label == "ALTA"
+        if contar:
+            self.andamento.achou(len(records))
         with self.lock:
             if label != "ALTA" and not self.conferir_created:
                 self.conferir_dir.mkdir(parents=True, exist_ok=True)
                 self.conferir_created = True
             for rec in records:
-                self.futures.append(self.pool.submit(download_one, rec, target_dir, label))
+                fut = self.pool.submit(download_one, rec, target_dir, label)
+                if contar:
+                    fut.add_done_callback(self._contar_baixada)
+                self.futures.append(fut)
                 self.submitted += 1
+
+    def _contar_baixada(self, fut):
+        if fut.result()[1] == "ok":
+            self.andamento.baixou()
 
     def finish(self):
         t0 = time.time()
@@ -1079,9 +1142,12 @@ def main():
     parser.add_argument("--dl-workers", type=int, default=40, help="Threads paralelas de download CDN (padrao: 40)")
     parser.add_argument("--usar-cache", action="store_true", help="Reutiliza caches locais de Superprix/Superbom/Fluminense")
     parser.add_argument("--sem-conferir", action="store_true", help="Baixa somente ALTA CONFIANCA (pula _CONFERIR)")
+    parser.add_argument("--andamento", action="store_true", help="Informa o andamento a API, para o Gestor mostrar (usado pelo GitHub Actions)")
     args = parser.parse_args()
     if args.tabela_url and not args.chave:
         parser.error("--tabela-url precisa de --chave")
+    if args.andamento and not args.tabela_url:
+        parser.error("--andamento precisa de --tabela-url")
 
     t_total = time.time()
     qrp_path = Path(args.qrp)
@@ -1112,13 +1178,19 @@ def main():
     total_itens = len(qrp_items)
     qrp_items = [x for x in qrp_items if not (dest_dir / f"{x['ean']}.webp").exists()]
     log(f"Produtos       : {total_itens} codigos de barras validos, {len(qrp_items)} ainda sem foto ({time.time() - t_total:.2f}s)")
+    andamento = None
+    if args.andamento:
+        andamento = Andamento(args.tabela_url, args.chave)
+        andamento.iniciar(total_itens, len(qrp_items))
     if not qrp_items:
+        if andamento:
+            andamento.terminar()
         log("Nada a baixar: todos os produtos ja tem foto.")
         return
     log("\n[FASE 1] Disparando Atacadao + Superprix + Superbom + Fluminense + Downloads CDN em paralelo...")
 
     # Pool de downloads em streaming ja ativo desde o segundo 0!
-    streamer = StreamingDownloader(dest_dir, conferir_dir, max_workers=args.dl_workers)
+    streamer = StreamingDownloader(dest_dir, conferir_dir, max_workers=args.dl_workers, andamento=andamento)
 
     # Dispara os 3 catalogos independentes em background DESDE O SEGUNDO 0!
     bg_pool = ThreadPoolExecutor(max_workers=3)
@@ -1223,6 +1295,8 @@ def main():
     # Finaliza downloads pendentes (a maioria ja baixou durante as fases 1 e 2!)
     log(f"\n[FINAL] Concluindo downloads restantes ({streamer.submitted} enfileirados ao todo)...")
     all_res, ok_a, err_a, ok_c, err_c = streamer.finish()
+    if andamento:
+        andamento.terminar()
 
     # Grava relatorio CSV
     with open(report_path, "w", encoding="utf-8-sig", newline="") as f:

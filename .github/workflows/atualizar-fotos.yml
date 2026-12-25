@@ -18,6 +18,9 @@ jobs:
   fotos:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      API_URL: ${{ secrets.API_URL }}
+      CHAVE_TERMINAL: ${{ secrets.CHAVE_TERMINAL }}
     steps:
       - uses: actions/checkout@v4
 
@@ -28,11 +31,8 @@ jobs:
       - run: pip install requests Pillow
 
       - name: Baixar as fotos que faltam
-        env:
-          API_URL: ${{ secrets.API_URL }}
-          CHAVE_TERMINAL: ${{ secrets.CHAVE_TERMINAL }}
         # --sem-conferir: as de casamento duvidoso não são publicadas, então nem baixa.
-        run: python app/baixar_fotos.py --tabela-url "$API_URL" --chave "$CHAVE_TERMINAL" --dest . --sem-conferir
+        run: python app/baixar_fotos.py --tabela-url "$API_URL" --chave "$CHAVE_TERMINAL" --dest . --sem-conferir --andamento
 
       - name: Publicar as fotos novas
         run: |
@@ -47,3 +47,11 @@ jobs:
           # Uma foto enviada pelo Gestor durante a execução vale mais que a baixada aqui.
           git pull --rebase -X ours
           git push
+
+      # O Gestor mostra o resultado na aba Preços. Se a API não responder, a busca continua valendo.
+      - name: Avisar o Gestor do resultado
+        if: always()
+        run: |
+          estado=${{ job.status == 'success' && 'pronta' || 'falhou' }}
+          curl -fsS -m 20 -X POST "${API_URL%/}/api/foto" -H "x-chave: $CHAVE_TERMINAL" \
+            -H "content-type: application/json" -d "{\"estado\":\"$estado\"}" || echo "A API não recebeu o aviso."
